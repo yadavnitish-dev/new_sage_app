@@ -76,10 +76,18 @@ interface CitationData {
   sourceId: string;
 }
 
+export interface UploadedFile {
+  id: string;
+  name: string;
+  type: string;
+  isUploading: boolean;
+}
+
 export function ChatComponent({ chatId }: ChatComponentProps) {
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const router = useRouter();
   const [citationData, setCitationData] = useState<CitationData | null>(null);
+  const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([]);
   const utils = api.useUtils();
 
   const { data: chatData } = api.chat.getById.useQuery(
@@ -168,13 +176,20 @@ export function ChatComponent({ chatId }: ChatComponentProps) {
 
   const handleMessageSubmit = async (
     messageText: string,
-    fileIds?: string[],
   ) => {
     if (!messageText.trim() || isLoading) return;
 
+    // Get all uploaded file IDs (excluding files that are still uploading)
+    const fileIds = uploadedFiles
+      .filter(file => !file.isUploading)
+      .map(file => file.id);
+
+    // Clear uploaded files immediately before sending
+    setUploadedFiles([]);
+
     await sendMessage(
       { text: messageText },
-      { body: { fileIds: fileIds ?? [] } },
+      { body: { fileIds } },
     );
   };
 
@@ -202,28 +217,81 @@ export function ChatComponent({ chatId }: ChatComponentProps) {
                 </div>
               ) : (
                 <div className="mx-auto max-w-4xl space-y-4">
-                  {messages.map((message) => (
-                    <div
-                      key={message.id}
-                      className={`flex ${
-                        message.role === "user"
-                          ? "justify-end"
-                          : "justify-start"
-                      }`}
-                    >
+                  {messages.map((message, index) => {
+                    // Find the corresponding message data from chatData to get files
+                    const messageData = chatData?.messages.find(
+                      (msg) => msg.id === message.id
+                    );
+                    
+                    // For new messages (not yet in DB), show currently uploaded files if it's a user message
+                    const isNewMessage = !messageData;
+                    const isLastUserMessage = message.role === "user" && index === messages.length - 2;
+                    
+                    let filesToDisplay: Array<{ file: { id: string; name: string } }> = [];
+                    
+                    if (messageData?.messageFiles) {
+                      // Message from DB - use its associated files
+                      filesToDisplay = messageData.messageFiles;
+                    } else if (isNewMessage && message.role === "user" && uploadedFiles.length > 0) {
+                      // New user message - show currently uploaded files
+                      filesToDisplay = uploadedFiles
+                        .filter(f => !f.isUploading)
+                        .map(f => ({ file: { id: f.id, name: f.name } }));
+                    }
+
+                    return (
                       <div
-                        className={`flex space-x-2 ${
+                        key={message.id}
+                        className={`flex ${
                           message.role === "user"
-                            ? "max-w-[80%] flex-row-reverse space-x-reverse"
-                            : ""
+                            ? "justify-end"
+                            : "justify-start"
                         }`}
                       >
                         <div
-                          className={`rounded-lg px-4 py-2 ${
-                            message.role === "user" ? "bg-muted" : "bg-gray-100"
+                          className={`flex space-x-2 ${
+                            message.role === "user"
+                              ? "max-w-[80%] flex-row-reverse space-x-reverse"
+                              : ""
                           }`}
                         >
-                          <p className="whitespace-pre-wrap">
+                          <div
+                            className={`rounded-lg px-4 py-2 ${
+                              message.role === "user" ? "bg-muted" : "bg-gray-100"
+                            }`}
+                          >
+                            {/* Display attached files */}
+                            {filesToDisplay.length > 0 && (
+                              <div className="mb-3 flex flex-wrap gap-2">
+                                {filesToDisplay.map((messageFile) => (
+                                  <div
+                                    key={messageFile.file.id}
+                                    className="flex items-center space-x-2 rounded-xl border border-gray-200 bg-white px-3 py-2 shadow-sm"
+                                  >
+                                    <div className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-red-500">
+                                      <svg
+                                        className="h-4 w-4 text-white"
+                                        fill="currentColor"
+                                        viewBox="0 0 20 20"
+                                      >
+                                        <path
+                                          fillRule="evenodd"
+                                          d="M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4zm2 6a1 1 0 011-1h6a1 1 0 110 2H7a1 1 0 01-1-1zm1 3a1 1 0 100 2h6a1 1 0 100-2H7z"
+                                          clipRule="evenodd"
+                                        />
+                                      </svg>
+                                    </div>
+                                    <div className="min-w-0">
+                                      <p className="max-w-[150px] truncate text-xs font-medium text-gray-900">
+                                        {messageFile.file.name}
+                                      </p>
+                                      <p className="text-xs text-gray-500">PDF</p>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            <p className="whitespace-pre-wrap">
                             {message.parts
                               ?.filter((part) => part.type === "text")
                               .map((part, _index) => (
@@ -270,16 +338,40 @@ export function ChatComponent({ chatId }: ChatComponentProps) {
                                   {part.text}
                                 </Streamdown>
                               ))}
-                          </p>
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  
+                  {/* Loading indicator during streaming */}
+                  {isLoading && (
+                    <div className="flex justify-start">
+                      <div className="flex space-x-2">
+                        <div className="rounded-lg bg-gray-100 px-4 py-3">
+                          <div className="flex items-center space-x-2">
+                            <div className="flex space-x-1">
+                              <div className="h-2 w-2 animate-bounce rounded-full bg-gray-400" style={{ animationDelay: '0ms' }}></div>
+                              <div className="h-2 w-2 animate-bounce rounded-full bg-gray-400" style={{ animationDelay: '150ms' }}></div>
+                              <div className="h-2 w-2 animate-bounce rounded-full bg-gray-400" style={{ animationDelay: '300ms' }}></div>
+                            </div>
+                            <span className="text-sm text-gray-500">Thinking...</span>
+                          </div>
                         </div>
                       </div>
                     </div>
-                  ))}
+                  )}
                 </div>
               )}
             </ScrollArea>
 
-            <ChatInput onSubmit={handleMessageSubmit} disabled={isLoading} />
+            <ChatInput 
+              onSubmit={handleMessageSubmit} 
+              disabled={isLoading}
+              uploadedFiles={uploadedFiles}
+              setUploadedFiles={setUploadedFiles}
+            />
           </div>
         </ResizablePanel>
 
