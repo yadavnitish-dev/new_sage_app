@@ -1,0 +1,257 @@
+import { google } from "@ai-sdk/google";
+import {
+  createUIMessageStream,
+  createUIMessageStreamResponse,
+  smoothStream,
+  streamText,
+} from "ai";
+import { NextRequest } from "next/server";
+import { z } from "zod";
+import { auth } from "@/server/auth";
+import { db } from "@/server/db";
+
+import { HfInference } from "@huggingface/inference";
+import { QdrantClient } from "@qdrant/js-client-rest";
+
+const hf = new HfInference(process.env.HUGGINGFACE_API_KEY);
+const qdrantClient = new QdrantClient({
+  url: process.env.QDRANT_URL || "http://localhost:6333",
+});
+
+const collectionName = "document-embeddings-hf";
+
+const ensureCollectionExists = async () => {
+  try {
+    const collections = await qdrantClient.getCollections();
+    const collectionExists = collections.collections.some(
+      (collection) => collection.name === collectionName,
+    );
+
+    if (!collectionExists) {
+      console.log(`Collection "${collectionName}" not found. Creating it...`);
+      await qdrantClient.createCollection(collectionName, {
+        vectors: {
+          size: 384,
+          distance: "Cosine",
+        },
+      });
+      console.log(`Collection "${collectionName}" created successfully.`);
+    }
+  } catch (error) {
+    console.error("Error ensuring collection exists:", error);
+    throw error;
+  }
+};
+
+const PROMPT = `
+### IMPERATIVE:  
+You are a world-class research assistant. Your task is to analyze the user's QUESTION based *exclusively* on the provided CONTEXT from documents.
+
+## CONTEXT:
+---
+{context}
+---
+
+## CHAT HISTORY:
+---
+{chatHistory}
+---
+
+## QUESTION:
+{question}
+
+### INSTRUCTIONS:
+1.  **Analyze the CONTEXT:** Answer the QUESTION using only the information within the CONTEXT section. Do not use any external knowledge.
+2.  **Cite Sources:** For every piece of information you use from the CONTEXT, you MUST provide a precise citation.
+
+3.  **Unique Citations:** Each citation must have a unique sequential number, even if multiple facts come from the same source. Do not repeat numbers. For example: [1], [2], [3], [4], etc.
+
+4.  **No Information:** If the CONTEXT does not contain the answer, state clearly "Based on the provided documents, I cannot answer this question."
+
+## CITATION RULES (APPLY STRICTLY):
+-   Format: <citation source-id="[ID]" file-page-number="[Page Number]" file-id="[File ID]" cited-text="[Exact Quoted Text]">[ID]</citation>
+-   Example: <citation source-id="1" file-page-number="5" file-id="e5232b9a-ab12..." cited-text="The company's revenue in 2023 was $1.2B.">[1]</citation>
+`;
+
+const requestSchema = z.object({
+  message: z.string(),
+  chatId: z.string().optional(),
+  fileIds: z.array(z.string()).optional(),
+});
+
+export async function POST(req: NextRequest) {
+  try {
+    const session = await auth();
+
+    if (!session?.user?.id) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+
+    const body = (await req.json()) as unknown;
+    const { message, chatId, fileIds } = requestSchema.parse(body);
+
+    let currentChatId = chatId;
+    let messageHistory: Array<{ role: "user" | "assistant"; content: string }> =
+      [];
+
+    if (currentChatId) {
+      const existingMessages = await db.message.findMany({
+        where: { chatId: currentChatId },
+        orderBy: { createdAt: "asc" },
+        select: { role: true, content: true },
+      });
+
+      messageHistory = existingMessages.map((msg) => ({
+        role: msg.role === "USER" ? ("user" as const) : ("assistant" as const),
+        content: msg.content,
+      }));
+    } else {
+      const chat = await db.chat.create({
+        data: {
+          userId: session.user.id,
+          title: message.slice(0, 50) + (message.length > 50 ? "..." : ""),
+        },
+      });
+      currentChatId = chat.id;
+    }
+
+    // Validate that all fileIds exist before creating the message
+    let validFileIds: string[] = [];
+    if (fileIds && fileIds.length > 0) {
+      const existingFiles = await db.file.findMany({
+        where: {
+          id: { in: fileIds },
+          userId: session.user.id, // Ensure files belong to the user
+        },
+        select: { id: true },
+      });
+      validFileIds = existingFiles.map((f) => f.id);
+
+      if (validFileIds.length !== fileIds.length) {
+        console.warn(
+          `Some file IDs are invalid or don't belong to user. Requested: ${fileIds.length}, Valid: ${validFileIds.length}`,
+        );
+      }
+    }
+
+    await db.message.create({
+      data: {
+        chatId: currentChatId,
+        role: "USER",
+        content: message,
+        messageFiles: {
+          createMany: {
+            data: validFileIds.map((fileId) => ({
+              fileId,
+            })),
+          },
+        },
+      },
+    });
+
+    const queryEmbedding = await hf.featureExtraction({
+      model: "sentence-transformers/all-MiniLM-L6-v2",
+      inputs: message,
+    });
+
+    if (!Array.isArray(queryEmbedding)) {
+      throw new Error("Failed to generate query embedding.");
+    }
+    const allRelevantFileIds =
+      validFileIds.length > 0
+        ? validFileIds
+        : await db.message
+            .findMany({
+              where: { chatId: currentChatId },
+              select: { messageFiles: { select: { fileId: true } } },
+            })
+            .then((msgs) =>
+              msgs.flatMap((m) => m.messageFiles.map((f) => f.fileId)),
+            );
+
+    await ensureCollectionExists();
+
+    const searchResult = await qdrantClient.search(collectionName, {
+      vector: queryEmbedding as number[],
+      limit: 5,
+      with_payload: true,
+      filter:
+        allRelevantFileIds && allRelevantFileIds.length > 0
+          ? { must: [{ key: "fileId", match: { any: allRelevantFileIds } }] }
+          : undefined,
+    });
+
+    const context = searchResult
+      .map((result, index) => {
+        const payload = result.payload;
+        const content = payload?.content as string;
+        const fileId = payload?.fileId as string;
+        const pageNumber = (payload?.loc as any)?.pageNumber ?? 1;
+
+        return `---
+Source ID: ${index + 1}
+File ID: ${fileId}
+Page Number: ${pageNumber}
+Content: ${content}
+---`;
+      })
+      .join("\n\n");
+
+    const stream = createUIMessageStream({
+      execute: async ({ writer }) => {
+        const model = google("gemini-2.5-flash");
+
+        const chatHistoryString = messageHistory
+          .map((msg) => `${msg.role}: ${msg.content}`)
+          .join("\n");
+
+        const finalPrompt = PROMPT.replace("{context}", context)
+          .replace("{chatHistory}", chatHistoryString)
+          .replace("{question}", message);
+
+        console.log("Final Prompt Sent to Gemini:\n", finalPrompt);
+
+        const result = streamText({
+          model,
+          prompt: finalPrompt,
+          temperature: 0.3,
+          experimental_transform: smoothStream(),
+          onFinish: () => {
+            console.log("finished streaming");
+          },
+        });
+
+        writer.merge(result.toUIMessageStream());
+        const fullText = await result.text;
+
+        writer.write({
+          type: "data-chatId",
+          data: {
+            chatId: currentChatId,
+          },
+          transient: true,
+        });
+
+        if (fullText) {
+          await db.message.create({
+            data: {
+              chatId: currentChatId,
+              role: "ASSISTANT",
+              content: fullText,
+              messageSources: {
+                createMany: {
+                  data: allRelevantFileIds.map((id) => ({ fileId: id })),
+                },
+              },
+            },
+          });
+        }
+      },
+    });
+
+    return createUIMessageStreamResponse({ stream });
+  } catch (error) {
+    console.error("Chat API error:", error);
+    return new Response("Internal Server Error", { status: 500 });
+  }
+}
