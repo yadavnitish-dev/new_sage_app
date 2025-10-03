@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/tooltip";
 import { ChatInput } from "@/components/chat/chat-input";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { PdfViewer } from "@/components/pdf/pdf-viewer";
 
 const XIcon = () => (
   <svg
@@ -42,42 +43,12 @@ const XIcon = () => (
 interface ChatComponentProps {
   chatId?: string;
 }
-const PdfViewer = ({
-  fileUrl,
-  textToHighlight,
-  initialPage,
-}: {
-  fileUrl: string;
-  textToHighlight: string;
-  initialPage?: number;
-}) => {
-  return (
-    <div className="h-full overflow-auto bg-gray-50 p-4">
-      <h3 className="mb-4 text-lg font-bold">PDF Viewer</h3>
-      <div className="space-y-2">
-        <p>
-          <span className="font-semibold">Initial Page:</span>{" "}
-          {initialPage ?? "N/A"}
-        </p>
-        <div className="mt-4 rounded-md border bg-white p-3 shadow-sm">
-          <p className="font-semibold text-gray-700">Highlighting Text:</p>
-          <blockquote className="my-2 border-l-4 border-blue-500 pl-4 text-gray-600 italic">
-            {textToHighlight}
-          </blockquote>
-        </div>
-      </div>
-    </div>
-  );
-};
-
-interface ChatComponentProps {
-  chatId?: string;
-}
 interface CitationData {
   citedText: string;
   pageNumber?: number;
   fileUrl: string;
   sourceId: string;
+  fileId: string;
 }
 
 export interface UploadedFile {
@@ -181,6 +152,7 @@ export function ChatComponent({ chatId }: ChatComponentProps) {
       pageNumber,
       fileUrl: `${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/public/files/${fileSource.file.supabasePath}`,
       sourceId,
+      fileId,
     });
   };
 
@@ -421,6 +393,7 @@ export function ChatComponent({ chatId }: ChatComponentProps) {
                     textToHighlight={citationData.citedText}
                     initialPage={citationData.pageNumber}
                     fileUrl={citationData.fileUrl}
+                    fileId={citationData.fileId}
                   />
                 </div>
               </div>
