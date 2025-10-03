@@ -38,6 +38,10 @@ const XIcon = () => (
   </svg>
 );
 
+
+interface ChatComponentProps {
+  chatId?: string;
+}
 const PdfViewer = ({
   fileUrl,
   textToHighlight,
@@ -88,6 +92,7 @@ export function ChatComponent({ chatId }: ChatComponentProps) {
   const router = useRouter();
   const [citationData, setCitationData] = useState<CitationData | null>(null);
   const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([]);
+  const [lastSubmittedFiles, setLastSubmittedFiles] = useState<UploadedFile[]>([]);
   const utils = api.useUtils();
 
   const { data: chatData } = api.chat.getById.useQuery(
@@ -122,6 +127,8 @@ export function ChatComponent({ chatId }: ChatComponentProps) {
     },
     onFinish: () => {
       void utils.chat.getById.invalidate();
+      // Clear the last submitted files when response is complete
+      setLastSubmittedFiles([]);
     },
   });
 
@@ -140,6 +147,15 @@ export function ChatComponent({ chatId }: ChatComponentProps) {
   }, [chatData?.messages, setMessages]);
 
   const isLoading = status === "submitted" || status === "streaming";
+
+  
+  // Check if we have any assistant response content
+  const lastMessage = messages[messages.length - 1];
+  const hasResponseContent = lastMessage?.role === "assistant" && 
+    lastMessage.parts?.some(part => part.type === "text" && part.text && part.text.length > 0);
+  
+  // Show loading when submitted or streaming but no content yet
+  const isWaitingForResponse = (status === "submitted" || status === "streaming") && !hasResponseContent;
 
   const handleCitationClick = ({
     messageId,
@@ -184,6 +200,10 @@ export function ChatComponent({ chatId }: ChatComponentProps) {
       .filter(file => !file.isUploading)
       .map(file => file.id);
 
+    // Store the files that are being submitted so they can be shown during loading
+    const filesToSubmit = uploadedFiles.filter(file => !file.isUploading);
+    setLastSubmittedFiles(filesToSubmit);
+
     // Clear uploaded files immediately before sending
     setUploadedFiles([]);
 
@@ -223,20 +243,26 @@ export function ChatComponent({ chatId }: ChatComponentProps) {
                       (msg) => msg.id === message.id
                     );
                     
-                    // For new messages (not yet in DB), show currently uploaded files if it's a user message
+                    // For new messages (not yet in DB), show files appropriately
                     const isNewMessage = !messageData;
                     const isLastUserMessage = message.role === "user" && index === messages.length - 2;
+                    const isLastMessage = index === messages.length - 1;
                     
                     let filesToDisplay: Array<{ file: { id: string; name: string } }> = [];
                     
                     if (messageData?.messageFiles) {
                       // Message from DB - use its associated files
                       filesToDisplay = messageData.messageFiles;
-                    } else if (isNewMessage && message.role === "user" && uploadedFiles.length > 0) {
-                      // New user message - show currently uploaded files
-                      filesToDisplay = uploadedFiles
-                        .filter(f => !f.isUploading)
-                        .map(f => ({ file: { id: f.id, name: f.name } }));
+                    } else if (isNewMessage && message.role === "user") {
+                      // For new user messages, show the submitted files during loading
+                      // or current uploaded files if not loading
+                      if (isLoading && lastSubmittedFiles.length > 0) {
+                        filesToDisplay = lastSubmittedFiles.map(f => ({ file: { id: f.id, name: f.name } }));
+                      } else if (!isLoading && uploadedFiles.length > 0) {
+                        filesToDisplay = uploadedFiles
+                          .filter(f => !f.isUploading)
+                          .map(f => ({ file: { id: f.id, name: f.name } }));
+                      }
                     }
 
                     return (
@@ -345,8 +371,8 @@ export function ChatComponent({ chatId }: ChatComponentProps) {
                     );
                   })}
                   
-                  {/* Loading indicator during streaming */}
-                  {isLoading && (
+                  {/* Loading indicator before response starts */}
+                  {isWaitingForResponse && (
                     <div className="flex justify-start">
                       <div className="flex space-x-2">
                         <div className="rounded-lg bg-gray-100 px-4 py-3">

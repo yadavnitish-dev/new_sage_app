@@ -209,8 +209,6 @@ Content: ${content}
           .replace("{chatHistory}", chatHistoryString)
           .replace("{question}", message);
 
-        console.log("Final Prompt Sent to Gemini:\n", finalPrompt);
-
         const result = streamText({
           model,
           prompt: finalPrompt,
